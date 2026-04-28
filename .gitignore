@@ -1,0 +1,10 @@
+target/
+dist/
+node_modules/
+.idea/
+.vscode/
+*.log
+database/databasechangelog.csv
+.env.local
+postgres-data/
+.env

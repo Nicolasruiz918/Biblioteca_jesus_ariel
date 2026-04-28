@@ -1,0 +1,178 @@
+name: Biblioteca CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  full-stack:
+    name: Backend, Frontend, Database y Swagger
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: biblioteca
+          POSTGRES_USER: biblioteca_user
+          POSTGRES_PASSWORD: biblioteca_pass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U biblioteca_user -d biblioteca"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build backend
+        working-directory: backend
+        env:
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/biblioteca
+          SPRING_DATASOURCE_USERNAME: biblioteca_user
+          SPRING_DATASOURCE_PASSWORD: biblioteca_pass
+        run: mvn -B package
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run Liquibase migrations
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/database:/liquibase/changelog" \
+            -w /liquibase/changelog \
+            liquibase/liquibase:4.29 \
+            --url=jdbc:postgresql://localhost:5432/biblioteca \
+            --username=biblioteca_user \
+            --password=biblioteca_pass \
+            --changelog-file=changelog-master.yaml \
+            update
+
+      - name: Start backend
+        working-directory: backend
+        env:
+          SERVER_PORT: "8080"
+          SPRING_DATASOURCE_URL: jdbc:postgresql://localhost:5432/biblioteca
+          SPRING_DATASOURCE_USERNAME: biblioteca_user
+          SPRING_DATASOURCE_PASSWORD: biblioteca_pass
+        run: |
+          java -jar target/*.jar > ../backend.log 2>&1 &
+          echo $! > ../backend.pid
+
+      - name: Wait for backend
+        run: |
+          for i in {1..60}; do
+            if curl -fsS http://localhost:8080/api/usuarios > /tmp/usuarios.json; then
+              exit 0
+            fi
+            sleep 2
+          done
+          cat backend.log
+          exit 1
+
+      - name: Test API CRUD and Swagger
+        env:
+          API_URL: http://localhost:8080/api
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          curl -fsS http://localhost:8080/v3/api-docs > /tmp/openapi.json
+
+          curl -fsS -X POST "$API_URL/usuarios" \
+            -H "Content-Type: application/json" \
+            -d "{\"nombre\":\"Usuario CI\",\"correo\":\"ci-$RUN_ID-$RUN_ATTEMPT@biblioteca.com\",\"telefono\":\"3000000000\"}" \
+            > /tmp/usuario.json
+          USUARIO_ID=$(python3 -c "import json; print(json.load(open('/tmp/usuario.json'))['id'])")
+
+          curl -fsS "$API_URL/usuarios/$USUARIO_ID" > /tmp/usuario-get.json
+          curl -fsS -X PUT "$API_URL/usuarios/$USUARIO_ID" \
+            -H "Content-Type: application/json" \
+            -d "{\"nombre\":\"Usuario CI Actualizado\",\"correo\":\"ci-$RUN_ID-$RUN_ATTEMPT@biblioteca.com\",\"telefono\":\"3111111111\"}" \
+            > /tmp/usuario-updated.json
+
+          curl -fsS -X POST "$API_URL/libros" \
+            -H "Content-Type: application/json" \
+            -d "{\"titulo\":\"Libro CI\",\"autor\":\"GitHub Actions\",\"isbn\":\"CI-$RUN_ID-$RUN_ATTEMPT\",\"categoria\":\"Pruebas\",\"disponible\":true}" \
+            > /tmp/libro.json
+          LIBRO_ID=$(python3 -c "import json; print(json.load(open('/tmp/libro.json'))['id'])")
+
+          curl -fsS "$API_URL/libros/$LIBRO_ID" > /tmp/libro-get.json
+          curl -fsS -X PUT "$API_URL/libros/$LIBRO_ID" \
+            -H "Content-Type: application/json" \
+            -d "{\"titulo\":\"Libro CI Actualizado\",\"autor\":\"GitHub Actions\",\"isbn\":\"CI-$RUN_ID-$RUN_ATTEMPT\",\"categoria\":\"Pruebas\",\"disponible\":true}" \
+            > /tmp/libro-updated.json
+
+          TODAY=$(date +%F)
+          curl -fsS -X POST "$API_URL/prestamos" \
+            -H "Content-Type: application/json" \
+            -d "{\"usuarioId\":$USUARIO_ID,\"libroId\":$LIBRO_ID,\"fechaPrestamo\":\"$TODAY\",\"fechaDevolucion\":null,\"estado\":\"PRESTADO\"}" \
+            > /tmp/prestamo.json
+          PRESTAMO_ID=$(python3 -c "import json; print(json.load(open('/tmp/prestamo.json'))['id'])")
+
+          curl -fsS "$API_URL/prestamos/$PRESTAMO_ID" > /tmp/prestamo-get.json
+          curl -fsS -X PUT "$API_URL/prestamos/$PRESTAMO_ID" \
+            -H "Content-Type: application/json" \
+            -d "{\"usuarioId\":$USUARIO_ID,\"libroId\":$LIBRO_ID,\"fechaPrestamo\":\"$TODAY\",\"fechaDevolucion\":\"$TODAY\",\"estado\":\"DEVUELTO\"}" \
+            > /tmp/prestamo-updated.json
+
+          curl -fsS "$API_URL/usuarios" > /tmp/usuarios-list.json
+          curl -fsS "$API_URL/libros" > /tmp/libros-list.json
+          curl -fsS "$API_URL/prestamos" > /tmp/prestamos-list.json
+
+          curl -fsS -X DELETE "$API_URL/prestamos/$PRESTAMO_ID"
+          curl -fsS -X DELETE "$API_URL/libros/$LIBRO_ID"
+          curl -fsS -X DELETE "$API_URL/usuarios/$USUARIO_ID"
+
+      - name: Start frontend
+        working-directory: frontend
+        env:
+          PORT: "3000"
+        run: |
+          npm start > ../frontend.log 2>&1 &
+          echo $! > ../frontend.pid
+
+      - name: Test frontend page
+        run: |
+          for i in {1..30}; do
+            if curl -fsS http://localhost:3000 > /tmp/frontend.html; then
+              exit 0
+            fi
+            sleep 2
+          done
+          cat frontend.log
+          exit 1
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          if [ -f backend.log ]; then cat backend.log; fi
+          if [ -f frontend.log ]; then cat frontend.log; fi
